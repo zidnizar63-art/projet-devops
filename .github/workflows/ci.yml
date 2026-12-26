@@ -1,0 +1,99 @@
+name: CI-CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  pipeline:
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt pytest bandit
+
+      - name: Run tests
+        run: pytest -v
+
+      - name: SAST - Bandit
+        run: |
+          set -o pipefail
+          bandit -r app.py | tee bandit-report.txt
+
+      - name: Build Docker image
+        run: docker build -t tasks-api:latest .
+
+      - name: DAST - OWASP ZAP
+        run: |
+          docker run -d --name api -p 5000:5000 tasks-api:latest
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:5000/health; then
+              break
+            fi
+            sleep 2
+          done
+
+          curl -fsS http://localhost:5000/health
+
+          mkdir -p zap
+          chmod 777 zap
+
+          docker run --network host \
+            -v "$PWD/zap:/zap/wrk" \
+            ghcr.io/zaproxy/zaproxy:stable \
+            zap-api-scan.py \
+            -t http://localhost:5000/openapi.json \
+            -f openapi \
+            -r zap-report.html \
+            -I
+
+      - name: Create Kubernetes cluster
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: ci
+
+      - name: Deploy to Kubernetes
+        run: |
+          kind load docker-image tasks-api:latest --name ci
+          kubectl apply -f k8s/
+          kubectl rollout status deployment/tasks-api --timeout=120s
+          kubectl get pods,svc
+
+      - name: Login to GHCR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io \
+            -u "${{ github.actor }}" --password-stdin
+
+      - name: Publish Docker image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}:latest
+          docker tag tasks-api:latest "$IMAGE"
+          docker push "$IMAGE"
+
+      - name: Upload security reports
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: security-reports
+          path: |
+            bandit-report.txt
+            zap/zap-report.html
+          if-no-files-found: warn
